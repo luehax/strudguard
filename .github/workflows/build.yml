@@ -1,0 +1,759 @@
+name: Build StrudGuard v3.0 AntiCheat
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Generate Project Structure
+        run: |
+          mkdir -p src/main/java/net/strudsmp/guard
+          mkdir -p src/main/resources
+
+          cat << 'EOF' > pom.xml
+          <project xmlns="http://maven.apache.org/POM/4.0.0"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+              <modelVersion>4.0.0</modelVersion>
+              <groupId>net.strudsmp</groupId>
+              <artifactId>StrudGuard</artifactId>
+              <version>3.0</version>
+              <properties>
+                  <maven.compiler.source>21</maven.compiler.source>
+                  <maven.compiler.target>21</maven.compiler.target>
+                  <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+              </properties>
+              <repositories>
+                  <repository>
+                      <id>google-maven-central</id>
+                      <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+                  </repository>
+                  <repository>
+                      <id>papermc</id>
+                      <url>https://repo.papermc.io/repository/maven-public/</url>
+                  </repository>
+              </repositories>
+              <dependencies>
+                  <dependency>
+                      <groupId>io.papermc.paper</groupId>
+                      <artifactId>paper-api</artifactId>
+                      <version>26.2.build.112-stable</version>
+                      <scope>provided</scope>
+                  </dependency>
+              </dependencies>
+          </project>
+          EOF
+
+          cat << 'EOF' > src/main/resources/plugin.yml
+          name: StrudGuard
+          version: 3.0
+          main: net.strudsmp.guard.StrudGuard
+          api-version: '1.21'
+          description: Private OP-Only Anti-Cheat for Strudsmp.net
+          commands:
+            sg:
+              description: StrudGuard OP Anti-Cheat commands
+              usage: /sg <alerts|sound|mode <silent|kick>|vl <player>|reset <player>>
+              aliases: [strudguard, ac]
+          permissions:
+            strudguard.bypass:
+              default: false
+          EOF
+
+          cat << 'EOF' > src/main/java/net/strudsmp/guard/PlayerData.java
+          package net.strudsmp.guard;
+
+          import java.util.ArrayDeque;
+          import java.util.Deque;
+          import java.util.HashMap;
+          import java.util.Map;
+
+          public class PlayerData {
+              public final Map<String, Integer> violations = new HashMap<>();
+              public long lastTotemPop = 0L;
+              public long lastVelocityTime = 0L;
+              public long lastTeleportTime = 0L;
+              public long lastCrystalPlace = 0L;
+              public long lastAnchorPlace = 0L;
+              public long lastAnchorCharge = 0L;
+              public long lastHotbarSwap = 0L;
+              public long lastAttackTime = 0L;
+              public long lastAttackTick = -1L;
+              public int attacksThisTick = 0;
+
+              // Movement & Physics tracking
+              public int airTicks = 0;
+              public int glideTicks = 0;
+              public int noSlowTicks = 0;
+              public int groundSpoofTicks = 0;
+              public double lastY = 0.0;
+              public double lastDy = 0.0;
+              public double lastDx = 0.0;
+              public double lastDz = 0.0;
+              public double peakFallY = 0.0;
+              public boolean trackingFall = false;
+              public long lastFallDamageTime = 0L;
+
+              // Timer & FastPlace tracking
+              public int movePacketsThisSec = 0;
+              public long moveWindowStart = 0L;
+              public int blocksPlacedThisSec = 0;
+              public long blockWindowStart = 0L;
+
+              // AimSnap tracking
+              public float lastYaw = 0.0f;
+              public float lastSnapDelta = 0.0f;
+              public long lastSnapTime = 0L;
+
+              public final Deque<Long> crystalDelays = new ArrayDeque<>();
+              public final Deque<Long> attackDelays = new ArrayDeque<>();
+
+              public int addVL(String check, int amount) {
+                  int next = violations.getOrDefault(check, 0) + amount;
+                  violations.put(check, next);
+                  return next;
+              }
+
+              public void decayAll() {
+                  violations.replaceAll((k, v) -> Math.max(0, v - 1));
+                  violations.entrySet().removeIf(e -> e.getValue() <= 0);
+              }
+          }
+          EOF
+
+          cat << 'EOF' > src/main/java/net/strudsmp/guard/StrudGuard.java
+          package net.strudsmp.guard;
+
+          import net.kyori.adventure.text.Component;
+          import net.kyori.adventure.text.event.ClickEvent;
+          import net.kyori.adventure.text.event.HoverEvent;
+          import net.kyori.adventure.text.format.NamedTextColor;
+          import net.kyori.adventure.text.format.TextDecoration;
+          import org.bukkit.Bukkit;
+          import org.bukkit.GameMode;
+          import org.bukkit.Location;
+          import org.bukkit.Material;
+          import org.bukkit.Sound;
+          import org.bukkit.command.Command;
+          import org.bukkit.command.CommandExecutor;
+          import org.bukkit.command.CommandSender;
+          import org.bukkit.entity.EnderCrystal;
+          import org.bukkit.entity.Entity;
+          import org.bukkit.entity.LivingEntity;
+          import org.bukkit.entity.Player;
+          import org.bukkit.event.EventHandler;
+          import org.bukkit.event.EventPriority;
+          import org.bukkit.event.Listener;
+          import org.bukkit.event.block.Action;
+          import org.bukkit.event.block.BlockPlaceEvent;
+          import org.bukkit.event.entity.EntityDamageByEntityEvent;
+          import org.bukkit.event.entity.EntityDamageEvent;
+          import org.bukkit.event.entity.EntityResurrectEvent;
+          import org.bukkit.event.inventory.InventoryClickEvent;
+          import org.bukkit.event.player.*;
+          import org.bukkit.inventory.ItemStack;
+          import org.bukkit.plugin.java.JavaPlugin;
+          import org.bukkit.potion.PotionEffectType;
+          import org.bukkit.util.BoundingBox;
+          import org.bukkit.util.Vector;
+
+          import java.util.*;
+          import java.util.concurrent.ConcurrentHashMap;
+
+          public class StrudGuard extends JavaPlugin implements Listener, CommandExecutor {
+
+              private final Map<UUID, PlayerData> dataMap = new ConcurrentHashMap<>();
+              private final Set<UUID> alertsDisabled = ConcurrentHashMap.newKeySet();
+              private final Set<UUID> soundDisabled = ConcurrentHashMap.newKeySet();
+              private boolean kickMode = false; // Default: Silent proof mode (OP alerts + silent cancel)
+
+              @Override
+              public void onEnable() {
+                  Bukkit.getPluginManager().registerEvents(this, this);
+                  if (getCommand("sg") != null) {
+                      getCommand("sg").setExecutor(this);
+                  }
+                  Bukkit.getScheduler().runTaskTimer(this, () -> {
+                      for (PlayerData data : dataMap.values()) {
+                          data.decayAll();
+                      }
+                  }, 1200L, 1200L);
+
+                  getLogger().info("StrudGuard v3.0 enabled - Full Movement, Exploit & Krypton Anti-Cheat active.");
+              }
+
+              private PlayerData getData(Player p) {
+                  return dataMap.computeIfAbsent(p.getUniqueId(), k -> new PlayerData());
+              }
+
+              private boolean isExempt(Player p) {
+                  if (p.hasPermission("strudguard.bypass")) return true;
+                  if (p.getGameMode() == GameMode.CREATIVE || p.getGameMode() == GameMode.SPECTATOR) return true;
+                  String name = p.getName();
+                  if (name.startsWith("*") || name.startsWith(".")) return true;
+                  if (p.getUniqueId().toString().startsWith("00000000-0000-0000")) return true;
+                  return false;
+              }
+
+              private boolean isNearSolid(Location loc) {
+                  for (double x = -0.35; x <= 0.35; x += 0.35) {
+                      for (double z = -0.35; z <= 0.35; z += 0.35) {
+                          Material mat = loc.clone().add(x, -0.25, z).getBlock().getType();
+                          if (mat.isSolid() || mat == Material.SCAFFOLDING || mat == Material.SLIME_BLOCK) {
+                              return true;
+                          }
+                      }
+                  }
+                  return false;
+              }
+
+              private void flag(Player p, String check, String info, int maxVl) {
+                  PlayerData data = getData(p);
+                  int vl = data.addVL(check, 1);
+
+                  String brand = p.getClientBrandName() != null ? p.getClientBrandName() : "unknown";
+                  double tps = Math.min(20.0, Bukkit.getTPS()[0]);
+
+                  Component hover = Component.text("StrudGuard v3.0 Detection\n", NamedTextColor.RED, TextDecoration.BOLD)
+                          .append(Component.text("Player: ", NamedTextColor.GRAY)).append(Component.text(p.getName() + "\n", NamedTextColor.WHITE))
+                          .append(Component.text("Check: ", NamedTextColor.GRAY)).append(Component.text(check + " (" + info + ")\n", NamedTextColor.YELLOW))
+                          .append(Component.text("Ping: ", NamedTextColor.GRAY)).append(Component.text(p.getPing() + "ms  ", NamedTextColor.WHITE))
+                          .append(Component.text("TPS: ", NamedTextColor.GRAY)).append(Component.text(String.format("%.1f\n", tps), NamedTextColor.WHITE))
+                          .append(Component.text("Client: ", NamedTextColor.GRAY)).append(Component.text(brand + "\n\n", NamedTextColor.AQUA))
+                          .append(Component.text("Click to teleport to " + p.getName(), NamedTextColor.GREEN));
+
+                  Component msg = Component.text("[SG] ", NamedTextColor.DARK_RED, TextDecoration.BOLD)
+                          .append(Component.text(p.getName(), NamedTextColor.WHITE))
+                          .append(Component.text(" failed ", NamedTextColor.GRAY))
+                          .append(Component.text(check, NamedTextColor.RED))
+                          .append(Component.text(" (" + info + ") ", NamedTextColor.DARK_GRAY))
+                          .append(Component.text("[" + vl + "/" + maxVl + "]", NamedTextColor.GOLD))
+                          .hoverEvent(HoverEvent.showText(hover))
+                          .clickEvent(ClickEvent.runCommand("/tp " + p.getName()));
+
+                  getLogger().info("[StrudGuard] " + p.getName() + " failed " + check + " (" + info + ") [" + vl + "/" + maxVl + "]");
+
+                  for (Player online : Bukkit.getOnlinePlayers()) {
+                      if (online.isOp() && !alertsDisabled.contains(online.getUniqueId())) {
+                          online.sendMessage(msg);
+                          if (!soundDisabled.contains(online.getUniqueId())) {
+                              online.playSound(online.getLocation(), Sound.BLOCK_NOTE_BLOCK_PLING, 0.7f, 1.8f);
+                          }
+                      }
+                  }
+
+                  if (kickMode && vl >= maxVl) {
+                      data.violations.put(check, 0);
+                      Bukkit.getScheduler().runTask(this, () ->
+                              p.kick(Component.text("Disconnected", NamedTextColor.GRAY)));
+                  }
+              }
+
+              @EventHandler
+              public void onJoin(PlayerJoinEvent e) {
+                  getData(e.getPlayer());
+              }
+
+              @EventHandler
+              public void onQuit(PlayerQuitEvent e) {
+                  dataMap.remove(e.getPlayer().getUniqueId());
+              }
+
+              @EventHandler
+              public void onVelocity(PlayerVelocityEvent e) {
+                  getData(e.getPlayer()).lastVelocityTime = System.currentTimeMillis();
+              }
+
+              @EventHandler
+              public void onTeleport(PlayerTeleportEvent e) {
+                  PlayerData data = getData(e.getPlayer());
+                  data.lastTeleportTime = System.currentTimeMillis();
+                  data.airTicks = 0;
+                  data.trackingFall = false;
+              }
+
+              @EventHandler
+              public void onHotbarSwap(PlayerItemHeldEvent e) {
+                  getData(e.getPlayer()).lastHotbarSwap = System.currentTimeMillis();
+              }
+
+              // =========================================================
+              // 1. GOD MODE & NO-FALL DAMAGE VERIFICATION
+              // =========================================================
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              public void onAnyDamage(EntityDamageEvent e) {
+                  if (!(e.getEntity() instanceof Player p) || isExempt(p)) return;
+                  PlayerData data = getData(p);
+
+                  if (e.getCause() == EntityDamageEvent.DamageCause.FALL) {
+                      data.lastFallDamageTime = System.currentTimeMillis();
+                      data.trackingFall = false;
+                  }
+
+                  // GodMode-A: Player takes >= 2.0 final damage with no absorption/totem, yet HP doesn't move
+                  if (e.getFinalDamage() >= 2.0 && p.getAbsorptionAmount() <= 0.0 && !p.isInvulnerable()) {
+                      double hpBefore = p.getHealth();
+                      long totemBefore = data.lastTotemPop;
+                      Bukkit.getScheduler().runTaskLater(this, () -> {
+                          if (!p.isOnline() || p.isDead() || isExempt(p)) return;
+                          if (data.lastTotemPop != totemBefore) return; // Totem popped legitimately
+                          if (p.hasPotionEffect(PotionEffectType.REGENERATION)) return;
+                          if (p.getHealth() >= hpBefore) {
+                              flag(p, "GodMode-A", String.format("0 HP lost on %.1f dmg", e.getFinalDamage()), 5);
+                          }
+                      }, 1L);
+                  }
+              }
+
+              // =========================================================
+              // 2. AUTO TOTEM / INV TOTEM / HOVER TOTEM (A, B, C)
+              // =========================================================
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              public void onTotemPop(EntityResurrectEvent e) {
+                  if (e.getEntity() instanceof Player p && !isExempt(p)) {
+                      getData(p).lastTotemPop = System.currentTimeMillis();
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+              public void onInventoryClick(InventoryClickEvent e) {
+                  if (!(e.getWhoClicked() instanceof Player p) || isExempt(p)) return;
+                  ItemStack cursor = e.getCursor();
+                  ItemStack current = e.getCurrentItem();
+                  boolean isTotem = (cursor != null && cursor.getType() == Material.TOTEM_OF_UNDYING)
+                          || (current != null && current.getType() == Material.TOTEM_OF_UNDYING);
+                  if (!isTotem) return;
+
+                  PlayerData data = getData(p);
+                  long delta = System.currentTimeMillis() - data.lastTotemPop;
+                  if (delta > 0 && delta < 85) {
+                      e.setCancelled(true);
+                      flag(p, "AutoTotem-A", delta + "ms restock", 5);
+                  } else if (p.isSprinting() && delta < 350) {
+                      e.setCancelled(true);
+                      flag(p, "AutoTotem-B", "sprint-swap " + delta + "ms", 5);
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+              public void onSwapHand(PlayerSwapHandItemsEvent e) {
+                  Player p = e.getPlayer();
+                  if (isExempt(p)) return;
+                  if (e.getOffHandItem().getType() == Material.TOTEM_OF_UNDYING) {
+                      long delta = System.currentTimeMillis() - getData(p).lastTotemPop;
+                      if (delta > 0 && delta < 70) {
+                          e.setCancelled(true);
+                          flag(p, "AutoTotem-C", "F-swap " + delta + "ms", 5);
+                      }
+                  }
+              }
+
+              // =========================================================
+              // 3. ANCHOR MACRO, CRYSTAL MACRO & FAST PLACE
+              // =========================================================
+              @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+              public void onBlockPlace(BlockPlaceEvent e) {
+                  Player p = e.getPlayer();
+                  if (isExempt(p)) return;
+                  PlayerData data = getData(p);
+                  long now = System.currentTimeMillis();
+
+                  if (e.getBlockPlaced().getType() == Material.RESPAWN_ANCHOR) {
+                      data.lastAnchorPlace = now;
+                  }
+
+                  if (now - data.blockWindowStart > 1000) {
+                      data.blockWindowStart = now;
+                      data.blocksPlacedThisSec = 1;
+                  } else {
+                      data.blocksPlacedThisSec++;
+                      if (data.blocksPlacedThisSec > 18) {
+                          e.setCancelled(true);
+                          flag(p, "FastPlace-A", data.blocksPlacedThisSec + " bps", 8);
+                      }
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+              public void onInteract(PlayerInteractEvent e) {
+                  Player p = e.getPlayer();
+                  if (isExempt(p) || e.getAction() != Action.RIGHT_CLICK_BLOCK || e.getClickedBlock() == null) return;
+                  PlayerData data = getData(p);
+                  long now = System.currentTimeMillis();
+
+                  if (e.getItem() != null && e.getItem().getType() == Material.END_CRYSTAL) {
+                      data.lastCrystalPlace = now;
+                  }
+
+                  if (e.getClickedBlock().getType() == Material.RESPAWN_ANCHOR) {
+                      if (e.getItem() != null && e.getItem().getType() == Material.GLOWSTONE) {
+                          data.lastAnchorCharge = now;
+                      } else {
+                          long total = now - data.lastAnchorPlace;
+                          long chargeDelta = now - data.lastAnchorCharge;
+                          if (total > 0 && total < 55 && chargeDelta < 35) {
+                              e.setCancelled(true);
+                              flag(p, "AnchorMacro-A", total + "ms chain", 5);
+                          }
+                      }
+                  }
+              }
+
+              // =========================================================
+              // 4. COMBAT: CrystalMacro, MaceSwap, Reach, KillAura, TriggerBot, AimSnap
+              // =========================================================
+              @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+              public void onAttack(EntityDamageByEntityEvent e) {
+                  if (!(e.getDamager() instanceof Player p) || isExempt(p)) return;
+                  if (e.getCause() != EntityDamageEvent.DamageCause.ENTITY_ATTACK) return;
+
+                  PlayerData data = getData(p);
+                  Entity target = e.getEntity();
+                  long now = System.currentTimeMillis();
+
+                  if (target instanceof EnderCrystal) {
+                      long delta = now - data.lastCrystalPlace;
+                      if (delta > 0 && delta < 300) {
+                          if (delta < 15) {
+                              flag(p, "CrystalMacro-B", "instant " + delta + "ms", 8);
+                          }
+                          data.crystalDelays.addLast(delta);
+                          if (data.crystalDelays.size() > 8) data.crystalDelays.removeFirst();
+                          if (data.crystalDelays.size() == 8) {
+                              double avg = data.crystalDelays.stream().mapToLong(Long::longValue).average().orElse(0);
+                              double var = data.crystalDelays.stream().mapToDouble(d -> Math.pow(d - avg, 2)).average().orElse(0);
+                              double stdDev = Math.sqrt(var);
+                              if (stdDev < 2.5 && avg < 90) {
+                                  e.setCancelled(true);
+                                  flag(p, "CrystalMacro-A", String.format("std=%.2fms avg=%.0fms", stdDev, avg), 6);
+                              }
+                          }
+                      }
+                      return;
+                  }
+
+                  if (p.getInventory().getItemInMainHand().getType() == Material.MACE && p.getFallDistance() > 2.0f) {
+                      long swapDelta = now - data.lastHotbarSwap;
+                      if (swapDelta > 0 && swapDelta < 25) {
+                          e.setCancelled(true);
+                          flag(p, "MaceSwap-A", swapDelta + "ms swap-hit", 5);
+                          return;
+                      }
+                  }
+
+                  if (data.lastAttackTime > 0) {
+                      long atkDelta = now - data.lastAttackTime;
+                      if (atkDelta > 40 && atkDelta < 900) {
+                          data.attackDelays.addLast(atkDelta);
+                          if (data.attackDelays.size() > 10) data.attackDelays.removeFirst();
+                          if (data.attackDelays.size() == 10) {
+                              double avg = data.attackDelays.stream().mapToLong(Long::longValue).average().orElse(0);
+                              double var = data.attackDelays.stream().mapToDouble(d -> Math.pow(d - avg, 2)).average().orElse(0);
+                              double stdDev = Math.sqrt(var);
+                              if (stdDev < 4.0) {
+                                  flag(p, "TriggerBot-A", String.format("std=%.2fms avg=%.0fms", stdDev, avg), 6);
+                              }
+                          }
+                      }
+                  }
+                  data.lastAttackTime = now;
+
+                  if (now - data.lastSnapTime < 100 && data.lastSnapDelta > 110.0f) {
+                      flag(p, "AimSnap-A", String.format("%.1f deg snap", data.lastSnapDelta), 6);
+                  }
+
+                  long currentTick = Bukkit.getCurrentTick();
+                  if (data.lastAttackTick == currentTick) {
+                      data.attacksThisTick++;
+                      if (data.attacksThisTick > 2) {
+                          e.setCancelled(true);
+                          flag(p, "KillAura-Multi", data.attacksThisTick + " hits/tick", 5);
+                          return;
+                      }
+                  } else {
+                      data.lastAttackTick = currentTick;
+                      data.attacksThisTick = 1;
+                  }
+
+                  Location eye = p.getEyeLocation();
+                  BoundingBox box = target.getBoundingBox().clone().expand(0.15);
+                  double clampedX = Math.max(box.getMinX(), Math.min(eye.getX(), box.getMaxX()));
+                  double clampedY = Math.max(box.getMinY(), Math.min(eye.getY(), box.getMaxY()));
+                  double clampedZ = Math.max(box.getMinZ(), Math.min(eye.getZ(), box.getMaxZ()));
+                  double dist = eye.distance(new Location(p.getWorld(), clampedX, clampedY, clampedZ));
+
+                  double pingComp = Math.min(0.65, p.getPing() * 0.0025);
+                  double maxReach = 3.25 + pingComp;
+                  if (dist > maxReach) {
+                      e.setCancelled(true);
+                      flag(p, "Reach-A", String.format("%.2fb > %.2fb", dist, maxReach), 8);
+                      return;
+                  }
+
+                  if (target instanceof LivingEntity && dist > 1.2) {
+                      Vector toTarget = target.getLocation().add(0, target.getHeight() * 0.5, 0)
+                              .toVector().subtract(eye.toVector()).normalize();
+                      double angleDeg = Math.toDegrees(eye.getDirection().normalize().angle(toTarget));
+                      if (angleDeg > 82.0) {
+                          e.setCancelled(true);
+                          flag(p, "KillAura-FOV", String.format("%.1f deg", angleDeg), 6);
+                      }
+                  }
+              }
+
+              // =========================================================
+              // 5. FULL MOVEMENT: Flight (A/B/C), GroundSpoof, NoFall, Strafe, Speed, Timer, NoSlow
+              // =========================================================
+              @SuppressWarnings("deprecation")
+              @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+              public void onMove(PlayerMoveEvent e) {
+                  Player p = e.getPlayer();
+                  if (isExempt(p) || p.isFlying() || p.isGliding() || p.isRiptiding() || p.isInsideVehicle()) return;
+                  if (e.getFrom().getWorld() != e.getTo().getWorld()) return;
+
+                  PlayerData data = getData(p);
+                  long now = System.currentTimeMillis();
+
+                  // AimSnap yaw tracking
+                  float yawDiff = Math.abs(e.getTo().getYaw() - data.lastYaw) % 360.0f;
+                  if (yawDiff > 180.0f) yawDiff = 360.0f - yawDiff;
+                  if (yawDiff > 110.0f) {
+                      data.lastSnapDelta = yawDiff;
+                      data.lastSnapTime = now;
+                  }
+                  data.lastYaw = e.getTo().getYaw();
+
+                  // Timer-A: sustained >24 move packets per second
+                  if (now - data.moveWindowStart > 1000) {
+                      data.moveWindowStart = now;
+                      data.movePacketsThisSec = 1;
+                  } else {
+                      data.movePacketsThisSec++;
+                      if (data.movePacketsThisSec > 24 && Bukkit.getTPS()[0] > 18.5) {
+                          flag(p, "Timer-A", data.movePacketsThisSec + " pps", 8);
+                          data.movePacketsThisSec = 0;
+                      }
+                  }
+
+                  // Grace window after knockback/crystal explosions or teleports
+                  if (now - data.lastVelocityTime < 2000 || now - data.lastTeleportTime < 1500) {
+                      data.airTicks = 0;
+                      data.glideTicks = 0;
+                      data.noSlowTicks = 0;
+                      data.groundSpoofTicks = 0;
+                      data.trackingFall = false;
+                      return;
+                  }
+
+                  double dx = e.getTo().getX() - e.getFrom().getX();
+                  double dy = e.getTo().getY() - e.getFrom().getY();
+                  double dz = e.getTo().getZ() - e.getFrom().getZ();
+                  double horiz = Math.hypot(dx, dz);
+
+                  boolean serverOnGround = isNearSolid(e.getTo());
+                  boolean clientOnGround = p.isOnGround();
+                  boolean inLiquidOrClimb = p.isInWater() || p.isInLava() || p.isClimbing()
+                          || e.getTo().getBlock().getType() == Material.COBWEB
+                          || e.getTo().getBlock().getType() == Material.POWDER_SNOW;
+
+                  // GroundSpoof-A: Client claims onGround in mid-air
+                  if (clientOnGround && !serverOnGround && !inLiquidOrClimb && data.airTicks > 4) {
+                      data.groundSpoofTicks++;
+                      if (data.groundSpoofTicks >= 3) {
+                          flag(p, "GroundSpoof-A", "spoofed onGround at airTicks=" + data.airTicks, 6);
+                          data.groundSpoofTicks = 0;
+                      }
+                  } else {
+                      data.groundSpoofTicks = 0;
+                  }
+
+                  // NoFall-A: Fell > 4.5 blocks onto solid ground with zero fall damage
+                  if (!serverOnGround && !inLiquidOrClimb && !p.hasPotionEffect(PotionEffectType.SLOW_FALLING)) {
+                      if (!data.trackingFall) {
+                          data.trackingFall = true;
+                          data.peakFallY = e.getFrom().getY();
+                      } else if (e.getTo().getY() > data.peakFallY) {
+                          data.peakFallY = e.getTo().getY();
+                      }
+                  } else if (serverOnGround && data.trackingFall) {
+                      double fallDist = data.peakFallY - e.getTo().getY();
+                      data.trackingFall = false;
+                      Material landBlock = e.getTo().clone().add(0, -0.25, 0).getBlock().getType();
+                      boolean safeLanding = inLiquidOrClimb || landBlock == Material.SLIME_BLOCK
+                              || landBlock == Material.HAY_BLOCK || landBlock == Material.HONEY_BLOCK
+                              || landBlock.name().contains("BED");
+                      if (fallDist > 4.5 && !safeLanding) {
+                          Bukkit.getScheduler().runTaskLater(this, () -> {
+                              if (!p.isOnline() || isExempt(p)) return;
+                              if (System.currentTimeMillis() - data.lastFallDamageTime > 500) {
+                                  flag(p, "NoFall-A", String.format("fell %.1fb with 0 dmg", fallDist), 5);
+                              }
+                          }, 3L);
+                      }
+                  }
+
+                  // NoSlow-A
+                  if ((p.isHandRaised() || p.isBlocking()) && horiz > 0.24 && !inLiquidOrClimb) {
+                      data.noSlowTicks++;
+                      if (data.noSlowTicks > 6) {
+                          e.setTo(e.getFrom());
+                          flag(p, "NoSlow-A", String.format("%.2f b/t while using item", horiz), 8);
+                          data.noSlowTicks = 0;
+                          return;
+                      }
+                  } else {
+                      data.noSlowTicks = 0;
+                  }
+
+                  // Speed-A
+                  double maxSpeed = 0.78;
+                  if (p.hasPotionEffect(PotionEffectType.SPEED)) {
+                      int amp = p.getPotionEffect(PotionEffectType.SPEED).getAmplifier() + 1;
+                      maxSpeed += amp * 0.14;
+                  }
+                  if (horiz > maxSpeed && !inLiquidOrClimb) {
+                      e.setTo(e.getFrom());
+                      flag(p, "Speed-A", String.format("%.2f b/t", horiz), 10);
+                      return;
+                  }
+
+                  // Flight-C (HighJump / Step)
+                  double maxStep = 0.65;
+                  if (p.hasPotionEffect(PotionEffectType.JUMP_BOOST)) {
+                      maxStep += (p.getPotionEffect(PotionEffectType.JUMP_BOOST).getAmplifier() + 1) * 0.2;
+                  }
+                  if (dy > maxStep && !inLiquidOrClimb && !p.hasPotionEffect(PotionEffectType.LEVITATION)) {
+                      e.setTo(e.getFrom());
+                      flag(p, "Flight-C", String.format("HighJump/Step dy=%.2f", dy), 6);
+                      return;
+                  }
+
+                  // Airborne checks: Flight-A (Hover/Up), Flight-B (Glide), Strafe-A (Air direction snap)
+                  if (!serverOnGround && !inLiquidOrClimb && !p.hasPotionEffect(PotionEffectType.LEVITATION)) {
+                      data.airTicks++;
+
+                      // Flight-A: Hovering or ascending after jump apex
+                      if (data.airTicks > 14 && dy >= 0.0 && e.getTo().getY() >= data.lastY) {
+                          e.setTo(e.getFrom());
+                          flag(p, "Flight-A", "airTicks=" + data.airTicks + " dy=" + String.format("%.2f", dy), 8);
+                          return;
+                      }
+
+                      // Flight-B: Glide / SlowFall spoof (falling at constant slow rate)
+                      if (data.airTicks > 12 && dy < 0.0 && dy > -0.14 && Math.abs(dy - data.lastDy) < 0.015
+                              && !p.hasPotionEffect(PotionEffectType.SLOW_FALLING)) {
+                          data.glideTicks++;
+                          if (data.glideTicks > 5) {
+                              e.setTo(e.getFrom());
+                              flag(p, "Flight-B", String.format("Glide dy=%.3f", dy), 8);
+                              data.glideTicks = 0;
+                              return;
+                          }
+                      } else {
+                          data.glideTicks = 0;
+                      }
+
+                      // Strafe-A: Sharp >95 deg mid-air direction reversal at high speed
+                      double lastHoriz = Math.hypot(data.lastDx, data.lastDz);
+                      if (data.airTicks > 3 && horiz > 0.28 && lastHoriz > 0.28) {
+                          double dot = (dx * data.lastDx + dz * data.lastDz) / (horiz * lastHoriz);
+                          double angleDeg = Math.toDegrees(Math.acos(Math.max(-1.0, Math.min(1.0, dot))));
+                          if (angleDeg > 95.0) {
+                              e.setTo(e.getFrom());
+                              flag(p, "Strafe-A", String.format("air snap %.1f deg", angleDeg), 8);
+                              return;
+                          }
+                      }
+                  } else {
+                      data.airTicks = 0;
+                      data.glideTicks = 0;
+                  }
+
+                  data.lastY = e.getTo().getY();
+                  data.lastDy = dy;
+                  data.lastDx = dx;
+                  data.lastDz = dz;
+              }
+
+              // =========================================================
+              // STRICTLY OP-ONLY COMMANDS
+              // =========================================================
+              @Override
+              public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
+                  if (!sender.isOp()) {
+                      sender.sendMessage(Component.text("Unknown command. Type \"/help\" for help.", NamedTextColor.WHITE));
+                      return true;
+                  }
+                  if (args.length == 0) {
+                      sender.sendMessage(Component.text("StrudGuard v3.0 (OP): /sg <alerts|sound|mode <silent|kick>|vl <player>|reset <player>>", NamedTextColor.GOLD));
+                      return true;
+                  }
+                  if (args[0].equalsIgnoreCase("alerts") && sender instanceof Player p) {
+                      if (alertsDisabled.remove(p.getUniqueId())) {
+                          p.sendMessage(Component.text("[StrudGuard] OP Alerts ENABLED.", NamedTextColor.GREEN));
+                      } else {
+                          alertsDisabled.add(p.getUniqueId());
+                          p.sendMessage(Component.text("[StrudGuard] OP Alerts DISABLED.", NamedTextColor.RED));
+                      }
+                      return true;
+                  }
+                  if (args[0].equalsIgnoreCase("sound") && sender instanceof Player p) {
+                      if (soundDisabled.remove(p.getUniqueId())) {
+                          p.sendMessage(Component.text("[StrudGuard] Alert Sound Ping ENABLED.", NamedTextColor.GREEN));
+                      } else {
+                          soundDisabled.add(p.getUniqueId());
+                          p.sendMessage(Component.text("[StrudGuard] Alert Sound Ping DISABLED.", NamedTextColor.RED));
+                      }
+                      return true;
+                  }
+                  if (args[0].equalsIgnoreCase("mode") && args.length == 2) {
+                      if (args[1].equalsIgnoreCase("kick")) {
+                          kickMode = true;
+                          sender.sendMessage(Component.text("[StrudGuard] Mode set to AUTO-KICK.", NamedTextColor.RED));
+                      } else {
+                          kickMode = false;
+                          sender.sendMessage(Component.text("[StrudGuard] Mode set to SILENT (OP Alerts + Mitigate).", NamedTextColor.GREEN));
+                      }
+                      return true;
+                  }
+                  if (args[0].equalsIgnoreCase("vl") && args.length == 2) {
+                      Player target = Bukkit.getPlayer(args[1]);
+                      if (target == null) {
+                          sender.sendMessage(Component.text("Player not online.", NamedTextColor.RED));
+                          return true;
+                      }
+                      sender.sendMessage(Component.text("[StrudGuard] VLs for " + target.getName() + ": " + getData(target).violations, NamedTextColor.GOLD));
+                      return true;
+                  }
+                  if (args[0].equalsIgnoreCase("reset") && args.length == 2) {
+                      Player target = Bukkit.getPlayer(args[1]);
+                      if (target != null) {
+                          getData(target).violations.clear();
+                          sender.sendMessage(Component.text("[StrudGuard] Reset VLs for " + target.getName(), NamedTextColor.GREEN));
+                      }
+                      return true;
+                  }
+                  return true;
+              }
+          }
+          EOF
+
+      - name: Build JAR with Maven
+        run: mvn -B clean package
+
+      - name: Upload StrudGuard v3.0 JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: StrudGuard-3.0
+          path: target/StrudGuard-3.0.jar
