@@ -48,7 +48,7 @@ jobs:
                   <dependency>
                       <groupId>io.papermc.paper</groupId>
                       <artifactId>paper-api</artifactId>
-                      <version>26.2.build.112-stable</version>
+                      <version>1.21.4-R0.1-SNAPSHOT</version>
                       <scope>provided</scope>
                   </dependency>
               </dependencies>
@@ -301,13 +301,12 @@ jobs:
                       data.trackingFall = false;
                   }
 
-                  // GodMode-A: Player takes >= 2.0 final damage with no absorption/totem, yet HP doesn't move
                   if (e.getFinalDamage() >= 2.0 && p.getAbsorptionAmount() <= 0.0 && !p.isInvulnerable()) {
                       double hpBefore = p.getHealth();
                       long totemBefore = data.lastTotemPop;
                       Bukkit.getScheduler().runTaskLater(this, () -> {
                           if (!p.isOnline() || p.isDead() || isExempt(p)) return;
-                          if (data.lastTotemPop != totemBefore) return; // Totem popped legitimately
+                          if (data.lastTotemPop != totemBefore) return;
                           if (p.hasPotionEffect(PotionEffectType.REGENERATION)) return;
                           if (p.getHealth() >= hpBefore) {
                               flag(p, "GodMode-A", String.format("0 HP lost on %.1f dmg", e.getFinalDamage()), 5);
@@ -350,7 +349,7 @@ jobs:
               public void onSwapHand(PlayerSwapHandItemsEvent e) {
                   Player p = e.getPlayer();
                   if (isExempt(p)) return;
-                  if (e.getOffHandItem().getType() == Material.TOTEM_OF_UNDYING) {
+                  if (e.getOffHandItem() != null && e.getOffHandItem().getType() == Material.TOTEM_OF_UNDYING) {
                       long delta = System.currentTimeMillis() - getData(p).lastTotemPop;
                       if (delta > 0 && delta < 70) {
                           e.setCancelled(true);
@@ -525,7 +524,6 @@ jobs:
                   PlayerData data = getData(p);
                   long now = System.currentTimeMillis();
 
-                  // AimSnap yaw tracking
                   float yawDiff = Math.abs(e.getTo().getYaw() - data.lastYaw) % 360.0f;
                   if (yawDiff > 180.0f) yawDiff = 360.0f - yawDiff;
                   if (yawDiff > 110.0f) {
@@ -534,7 +532,6 @@ jobs:
                   }
                   data.lastYaw = e.getTo().getYaw();
 
-                  // Timer-A: sustained >24 move packets per second
                   if (now - data.moveWindowStart > 1000) {
                       data.moveWindowStart = now;
                       data.movePacketsThisSec = 1;
@@ -546,7 +543,6 @@ jobs:
                       }
                   }
 
-                  // Grace window after knockback/crystal explosions or teleports
                   if (now - data.lastVelocityTime < 2000 || now - data.lastTeleportTime < 1500) {
                       data.airTicks = 0;
                       data.glideTicks = 0;
@@ -567,7 +563,6 @@ jobs:
                           || e.getTo().getBlock().getType() == Material.COBWEB
                           || e.getTo().getBlock().getType() == Material.POWDER_SNOW;
 
-                  // GroundSpoof-A: Client claims onGround in mid-air
                   if (clientOnGround && !serverOnGround && !inLiquidOrClimb && data.airTicks > 4) {
                       data.groundSpoofTicks++;
                       if (data.groundSpoofTicks >= 3) {
@@ -578,7 +573,6 @@ jobs:
                       data.groundSpoofTicks = 0;
                   }
 
-                  // NoFall-A: Fell > 4.5 blocks onto solid ground with zero fall damage
                   if (!serverOnGround && !inLiquidOrClimb && !p.hasPotionEffect(PotionEffectType.SLOW_FALLING)) {
                       if (!data.trackingFall) {
                           data.trackingFall = true;
@@ -603,7 +597,6 @@ jobs:
                       }
                   }
 
-                  // NoSlow-A
                   if ((p.isHandRaised() || p.isBlocking()) && horiz > 0.24 && !inLiquidOrClimb) {
                       data.noSlowTicks++;
                       if (data.noSlowTicks > 6) {
@@ -616,7 +609,6 @@ jobs:
                       data.noSlowTicks = 0;
                   }
 
-                  // Speed-A
                   double maxSpeed = 0.78;
                   if (p.hasPotionEffect(PotionEffectType.SPEED)) {
                       int amp = p.getPotionEffect(PotionEffectType.SPEED).getAmplifier() + 1;
@@ -628,7 +620,6 @@ jobs:
                       return;
                   }
 
-                  // Flight-C (HighJump / Step)
                   double maxStep = 0.65;
                   if (p.hasPotionEffect(PotionEffectType.JUMP_BOOST)) {
                       maxStep += (p.getPotionEffect(PotionEffectType.JUMP_BOOST).getAmplifier() + 1) * 0.2;
@@ -639,18 +630,15 @@ jobs:
                       return;
                   }
 
-                  // Airborne checks: Flight-A (Hover/Up), Flight-B (Glide), Strafe-A (Air direction snap)
                   if (!serverOnGround && !inLiquidOrClimb && !p.hasPotionEffect(PotionEffectType.LEVITATION)) {
                       data.airTicks++;
 
-                      // Flight-A: Hovering or ascending after jump apex
                       if (data.airTicks > 14 && dy >= 0.0 && e.getTo().getY() >= data.lastY) {
                           e.setTo(e.getFrom());
                           flag(p, "Flight-A", "airTicks=" + data.airTicks + " dy=" + String.format("%.2f", dy), 8);
                           return;
                       }
 
-                      // Flight-B: Glide / SlowFall spoof (falling at constant slow rate)
                       if (data.airTicks > 12 && dy < 0.0 && dy > -0.14 && Math.abs(dy - data.lastDy) < 0.015
                               && !p.hasPotionEffect(PotionEffectType.SLOW_FALLING)) {
                           data.glideTicks++;
@@ -664,7 +652,6 @@ jobs:
                           data.glideTicks = 0;
                       }
 
-                      // Strafe-A: Sharp >95 deg mid-air direction reversal at high speed
                       double lastHoriz = Math.hypot(data.lastDx, data.lastDz);
                       if (data.airTicks > 3 && horiz > 0.28 && lastHoriz > 0.28) {
                           double dot = (dx * data.lastDx + dz * data.lastDz) / (horiz * lastHoriz);
